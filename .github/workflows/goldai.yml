@@ -1,0 +1,135 @@
+name: GoldAI
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: goldai
+jobs:
+  signal:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: check market
+        env:
+          TD_KEY: ${{ secrets.TD_KEY }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT: ${{ secrets.TG_CHAT }}
+          EVENT: ${{ github.event_name }}
+          FDR: "off"
+        run: |
+          cat > /tmp/bot.js <<'EOF'
+          // Same rules as the Python backtest. t = bar open time in seconds (UTC).
+          function resample(b, min) {          // bins anchored to 00:00 UTC-5, like HistData
+            const out = [], w = min * 60; let key = null;
+            for (const x of b) {
+              const k = Math.floor((x.t - 18000) / w) * w + 18000;
+              if (k !== key) { out.push({t:k, o:x.o, h:x.h, l:x.l, c:x.c}); key = k; }
+              else { const y = out[out.length-1]; y.h = Math.max(y.h, x.h); y.l = Math.min(y.l, x.l); y.c = x.c; }
+            }
+            return out;
+          }
+          function atr(b) {
+            const a = []; let v;
+            b.forEach((x,i) => { const tr = i ? Math.max(x.h-x.l, Math.abs(x.h-b[i-1].c), Math.abs(x.l-b[i-1].c)) : x.h-x.l;
+              v = i ? v + (tr - v) / 14 : tr; a.push(v); });
+            return a;
+          }
+          function sma(b, n) { let s = 0; return b.map((x,i) => { s += x.c; if (i >= n) s -= b[i-n].c; return i >= n-1 ? s/n : NaN; }); }
+          function maSignals(b) {
+            const a = atr(b), f = sma(b,12), m = sma(b,32), s = sma(b,200);
+            return b.map((x,i) => {
+              if (!i || Math.abs(x.c - s[i]) >= 6*a[i]) return 0;
+              if (f[i] > m[i] && f[i-1] <= m[i-1] && x.c > s[i]) return 1;
+              if (m[i] > f[i] && m[i-1] <= f[i-1] && x.c < s[i]) return -1;
+              return 0;
+            });
+          }
+          function fdrSignals(b) {
+            const n = b.length, sig = [new Array(n).fill(false), new Array(n).fill(false)];
+            const sh = new Array(n).fill(NaN), sl = new Array(n).fill(NaN); let ph = NaN, pl = NaN;
+            for (let i = 0; i < n; i++) {
+              const p = i - 2;
+              if (p >= 2) { const w = b.slice(p-2, p+3);
+                if (b[p].h === Math.max(...w.map(x=>x.h))) ph = b[p].h;
+                if (b[p].l === Math.min(...w.map(x=>x.l))) pl = b[p].l; }
+              sh[i] = ph; sl[i] = pl;
+            }
+            [1,-1].forEach((s, side) => {
+              let cnt = 0, last = null, base = null, age = 0;
+              for (let i = 30; i < n; i++) {
+                const x = b[i], c = s*x.c, lo = s > 0 ? x.l : -x.h;
+                const P = s > 0 ? sh[i] : -sl[i], V = s > 0 ? sl[i] : -sh[i];
+                if (c < V) { cnt = 0; base = null; }
+                if (c > P && P !== last) { cnt++; last = P; age = 0; if (cnt >= 2) base = P; }
+                age++;
+                if (base !== null && age > 2 && lo < base && c > base && s*(x.c - x.o) > 0) { sig[side][i] = true; base = null; }
+              }
+            });
+            return b.map((_,i) => sig[0][i] === sig[1][i] ? 0 : sig[0][i] ? 1 : -1);
+          }
+          // One trade at a time; returns the open or newest pending trade and the closed results.
+          function replay(b, sig, step) {
+            const a = atr(b), done = []; let open = null, wait = null;
+            for (let i = 0; i < b.length; i++) {
+              const x = b[i];
+              if (wait && !open) { const d = wait.d, R = 1.5*wait.a;
+                open = {d, time:x.t, entry:x.o, stop:x.o - d*R, target:x.o + d*2*R}; }
+              wait = null;
+              if (open) { const d = open.d;
+                const hs = d > 0 ? x.l <= open.stop : x.h >= open.stop, ht = d > 0 ? x.h >= open.target : x.l <= open.target;
+                if (hs || ht) { done.push({...open, win:!hs}); open = null; } }
+              if (!open && i >= 250 && sig[i]) wait = {d:sig[i], a:a[i], time:x.t + step, close:x.c};
+            }
+            return {open, wait, done};
+          }
+          function isOpen(t) {
+            const d = new Date((t - 18000) * 1000), day = d.getUTCDay(), h = d.getUTCHours(), md = (d.getUTCMonth()+1)*100 + d.getUTCDate();
+            return !(day === 6 || (day === 5 && h >= 17) || (day === 0 && h < 18) || h === 17 || md === 101 || md === 1225);
+          }
+
+          const fs = require('fs');
+          const {TD_KEY, TG_TOKEN, TG_CHAT, FDR, EVENT} = process.env;
+          const now = Date.now()/1000;
+          async function tg(text) {
+            const r = await fetch(`https://api.telegram.org/bot${TG_TOKEN}/sendMessage`, {method:'POST',
+              headers:{'content-type':'application/json'}, body: JSON.stringify({chat_id: TG_CHAT, text})});
+            if (!r.ok) throw new Error('Telegram ' + r.status);
+          }
+          async function load(interval, sec) {
+            const j = await (await fetch(`https://api.twelvedata.com/time_series?symbol=XAU/USD&interval=${interval}&outputsize=5000&timezone=UTC&order=asc&apikey=${TD_KEY}`)).json();
+            if (j.status !== 'ok') throw new Error('TwelveData ' + j.code);
+            return j.values.map(v => ({t:Date.parse(v.datetime.replace(' ','T')+'Z')/1000, o:+v.open, h:+v.high, l:+v.low, c:+v.close}))
+              .filter(x => isOpen(x.t) && x.t + sec <= now);
+          }
+          (async () => {
+            const test = EVENT === 'workflow_dispatch';
+            if (!test && !isOpen(now)) return;
+            let state = {}; try { state = JSON.parse(fs.readFileSync('state.json')) } catch {}
+            const jobs = [['ma', 'میانگین ۱۲/۳۲/۲۰۰ (۱ ساعته)', '1h', 3600, 3600, maSignals]];
+            if (FDR === 'on') jobs.push(['fdr', 'FDR آزمایشی (۴۵ دقیقه)', '15min', 900, 2700, fdrSignals]);
+            for (const [id, name, interval, sec, step, fn] of jobs) {
+              let b = await load(interval, sec);
+              if (id === 'fdr') b = resample(b, 45).filter(x => x.t + step <= now);
+              if (test) await tg(`ربات وصل شد. ${name}: ${b.length} کندل، آخرین قیمت ${b[b.length-1].c.toFixed(2)}`);
+              if (b.length < 300) continue;
+              const w = replay(b, fn(b), step).wait;
+              const age = w ? (now - w.time)/60 : 0;
+              if (!w || state[id] === w.time || age > 45) continue;
+              const d = w.d, R = 1.5*w.a, e = w.close;
+              await tg(`${d>0 ? '🟢🟢 خرید' : '🔴🔴 فروش'} XAUUSD\n${name}\nورود حدود ${e.toFixed(2)}\nحد ضرر ${(e-d*R).toFixed(2)}\nحد سود ${(e+d*2*R).toFixed(2)}\n` +
+                (age > 15 ? `⚠️ ${Math.round(age)} دقیقه دیر رسیده؛ وارد نشوید اگر قیمت دور شده.\n` : '') + 'فقط دمو. تقویم خبری را ببینید.');
+              state[id] = w.time; fs.writeFileSync('state.json', JSON.stringify(state));
+            }
+          })().catch(e => { console.error(e.message); process.exit(1); });
+
+          EOF
+          node /tmp/bot.js
+      - name: remember sent signals
+        run: |
+          [ -f state.json ] || exit 0
+          git add state.json
+          git diff --cached --quiet && exit 0
+          git -c user.name=goldai -c user.email=goldai@users.noreply.github.com commit -m state
+          git push
