@@ -89,6 +89,19 @@ jobs:
             return !(day === 6 || (day === 5 && h >= 17) || (day === 0 && h < 18) || h === 17 || md === 101 || md === 1225);
           }
 
+          // Tenkan peak/trough while Kijun is flat: signal on the last closed bar, target = Kijun
+          function tkSignal(b, i) {
+            const mid = (k, n) => { const w = b.slice(k-n+1, k+1); return (Math.max(...w.map(x=>x.h)) + Math.min(...w.map(x=>x.l))) / 2; };
+            if (i < 60) return null;
+            const kj = mid(i, 26);
+            for (let k = 1; k <= 3; k++) if (mid(i-k, 26) !== kj) return null;
+            const tk = mid(i, 9), step = tk - mid(i-1, 9);
+            let before = 0;
+            for (let k = i-1; k > i-40 && !before; k--) before = mid(k, 9) - mid(k-1, 9);
+            const d = tk > kj && step < 0 && before > 0 ? -1 : tk < kj && step > 0 && before < 0 ? 1 : 0;
+            const a = atr(b)[i], e = b[i].c;
+            return d && d*(kj - e) >= 0.3*a ? {d, entry: e, stop: e - d*1.5*a, target: kj, time: b[i].t + 3600} : null;
+          }
           const fs = require('fs');
           const {TD_KEY, TG_TOKEN, TG_CHAT, FDR, EVENT} = process.env;
           const now = Date.now()/1000;
@@ -114,6 +127,15 @@ jobs:
               if (id === 'fdr') b = resample(b, 45).filter(x => x.t + step <= now);
               if (test) await tg(`ربات وصل شد. ${name}: ${b.length} کندل، آخرین قیمت ${b[b.length-1].c.toFixed(2)}`);
               if (b.length < 300) continue;
+              if (id === 'ma') {
+                const g = tkSignal(b, b.length-1);
+                if (test) await tg(`استراتژی آزمایشی تنکان/کیجون فعال است.`);
+                const late = g ? (now - g.time)/60 : 0;
+                if (g && state.tk !== g.time && late <= 45) {
+                  await tg(`🧪 ${g.d>0 ? '🟢 خرید' : '🔴 فروش'} XAUUSD\nقله/دره تنکان با کیجون صاف (۱ ساعته، آزمایشی)\nورود حدود ${g.entry.toFixed(2)}\nحد ضرر ${g.stop.toFixed(2)}\nحد سود (کیجون) ${g.target.toFixed(2)}\nدر تست سودده نبود؛ فقط دمو.`);
+                  state.tk = g.time; fs.writeFileSync('state.json', JSON.stringify(state));
+                }
+              }
               const w = replay(b, fn(b), step).wait;
               const age = w ? (now - w.time)/60 : 0;
               if (!w || state[id] === w.time || age > 45) continue;
@@ -133,3 +155,4 @@ jobs:
           git diff --cached --quiet && exit 0
           git -c user.name=goldai -c user.email=goldai@users.noreply.github.com commit -m state
           git push
+          
