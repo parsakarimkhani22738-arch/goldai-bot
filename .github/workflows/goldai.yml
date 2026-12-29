@@ -102,6 +102,113 @@ jobs:
             const a = atr(b)[i], e = b[i].c;
             return d && d*(kj - e) >= 0.3*a ? {d, entry: e, stop: e - d*1.5*a, target: kj, time: b[i].t + 3600} : null;
           }
+          // Trendline break (1h), H4 EMA50 filter, target 2R, one trade at a time
+          function tlReplay(b, bounce) {
+            const w = bounce ? 8 : 3, rr = bounce ? 3 : 2;
+            const n = b.length, A = atr(b), h4 = resample(b, 240), tr = []; let e;
+            h4.forEach((x, i) => { e = i ? e + (x.c - e) * 2 / 51 : x.c; tr.push({end: x.t + 14400, v: Math.sign(x.c - e)}); });
+            const found = [];
+            [1, -1].forEach(s => {
+              const L = i => s > 0 ? b[i].l : -b[i].h, H = i => s > 0 ? b[i].h : -b[i].l, V = bounce ? L : H, P = [], used = new Set(); let next = w, k = 0;
+              for (; next < n - w; next++) { let ok = true; for (let j = next-w; j <= next+w; j++) if (bounce ? L(j) < L(next) : H(j) > H(next)) ok = false; if (ok) P.push(next); }
+              for (let i = 50; i < n; i++) {
+                while (k < P.length && P[k] <= i - w) k++;
+                if (k < 2) continue;
+                const p1 = P[k-2], p2 = P[k-1], key = p1 + ':' + p2;
+                if (used.has(key) || p2 - p1 < 10 || i - p2 > 100) continue;
+                const slope = (V(p2) - V(p1)) / (p2 - p1);
+                if (bounce ? slope <= 0 : slope >= 0) continue;
+                let broken = false;
+                for (let j = p1+1; j < i; j++) if (bounce ? s*b[j].c < V(p2) + slope*(j-p2) - .1*A[j] : s*b[j].c > V(p2) + slope*(j-p2) + .1*A[j]) { broken = true; break; }
+                if (broken) { used.add(key); continue; }
+                const line = V(p2) + slope*(i-p2), green = s*(b[i].c - b[i].o) > 0;
+                if (bounce) {
+                  if (L(i) <= line + .2*A[i] && s*b[i].c > line && green) { found.push({i, d: s, stop: s*(Math.min(L(i), line) - .3*A[i])}); used.add(key); }
+                } else if (s*b[i].c > line + .1*A[i] && green) {
+                  let low = L(i); for (let j = i-5; j < i; j++) low = Math.min(low, L(j));
+                  found.push({i, d: s, stop: s*(low - .2*A[i])}); used.add(key);
+                }
+              }
+            });
+            found.sort((x, y) => x.i - y.i);
+            let free = 0, k = -1, wait = null; const trades = [];
+            for (const g of found) {
+              const close = b[g.i].t + 3600;
+              if (close < free) continue;
+              while (k + 1 < tr.length && tr[k+1].end <= close) k++;
+              if (k < 0 || tr[k].v !== g.d) continue;
+              if (g.i === n - 1) { wait = {...g, time: close, entry: b[g.i].c}; break; }
+              const x = b[g.i+1], entry = x.o, R = g.d*(entry - g.stop);
+              if (R <= .3) continue;
+              const target = entry + g.d*rr*R; let closed = false;
+              for (let j = g.i+1; j < n; j++) {
+                const hs = g.d > 0 ? b[j].l <= g.stop : b[j].h >= g.stop, ht = g.d > 0 ? b[j].h >= target : b[j].l <= target;
+                if (hs || ht) { free = b[j].t + 60; trades.push({time: x.t, win: !hs}); closed = true; break; }
+              }
+              if (!closed) break;
+            }
+            return {wait, trades};
+          }
+          // true if price at bar i is reacting from a live 1h order block or inverse FVG in direction s
+          function zoneConfirm(b, i, s) {
+            const A = atr(b), L = k => s > 0 ? b[k].l : -b[k].h, H = k => s > 0 ? b[k].h : -b[k].l, C = k => s*b[k].c, O = k => s*b[k].o;
+            let live = [], opp = [], ob = false, ifvg = false;
+            for (let k = 3; k <= i; k++) {
+              if (k === i) for (const z of live) if (Math.min(L(k-2), L(k-1), L(k)) <= z.top + .2*A[k] && C(k) > z.bot) { if (z.kind === 'OB') ob = true; else ifvg = true; }
+              live = live.filter(z => C(k) >= z.bot && k - z.born < 100);
+              if (H(k) < L(k-2)) opp.push({bot:H(k), top:L(k-2), born:k});
+              opp = opp.filter(g => { if (C(k) > g.top) { live.push({kind:'IFVG', bot:g.bot, top:g.top, born:k}); return false; } return k - g.born <= 100; });
+              if (C(k) - O(k) >= 1.5*A[k-1]) for (let j = k-1; j >= k-3; j--) if (C(j) < O(j)) { if (C(k) > H(j)) live.push({kind:'OB', bot:L(j), top:H(j), born:k}); break; }
+            }
+            return {ob, ifvg};
+          }
+          // Fibonacci 0.5-0.618 pullback after a break of structure (1h), H4 EMA50 filter, target 1R
+          function fibReplay(b) {
+            const n = b.length, A = atr(b), w = 8, tr = []; let e;
+            resample(b, 240).forEach((x, i) => { e = i ? e + (x.c - e)*2/51 : x.c; tr.push({end: x.t + 14400, v: Math.sign(x.c - e)}); });
+            const found = [];
+            [1, -1].forEach(s => {
+              const H = i => s > 0 ? b[i].h : -b[i].l, L = i => s > 0 ? b[i].l : -b[i].h, C = i => s*b[i].c, O = i => s*b[i].o;
+              let lh = null, low = null, used = null, leg = null;
+              for (let i = 2*w+1; i < n; i++) {
+                const p = i - w;
+                if (p >= w) { let top = true, bot = true; for (let j = p-w; j <= p+w; j++) { if (H(j) > H(p)) top = false; if (L(j) < L(p)) bot = false; }
+                  if (top) lh = p; if (bot) low = p; }
+                if (!leg && lh !== null && lh !== used && low !== null && C(i) > H(lh)) {
+                  let st = L(i); for (let j = low; j < i; j++) st = Math.min(st, L(j));
+                  leg = {st, en: H(i), born: i}; used = lh; continue;
+                }
+                if (!leg) continue;
+                if (H(i) > leg.en) { leg.en = H(i); continue; }
+                const rg = leg.en - leg.st;
+                if (rg < 3*A[i] || i - leg.born > 100) { leg = null; continue; }
+                const stop = leg.en - .786*rg - .05*A[i];
+                if (L(i) < stop) { leg = null; continue; }
+                if (L(i) > leg.en - .5*rg) continue;
+                const r = H(i) - L(i), pin = r > 0 && Math.min(O(i), C(i)) - L(i) >= .5*r && C(i) >= L(i) + .6*r;
+                const eng = C(i) > O(i) && C(i-1) < O(i-1) && C(i) >= O(i-1);
+                if ((pin || eng) && C(i) > stop) { found.push({i, d: s, stop: s*stop}); leg = null; }
+              }
+            });
+            found.sort((x, y) => x.i - y.i);
+            let free = 0, k = -1, wait = null; const trades = [];
+            for (const g of found) {
+              const close = b[g.i].t + 3600;
+              if (close < free) continue;
+              while (k + 1 < tr.length && tr[k+1].end <= close) k++;
+              if (k < 0 || tr[k].v !== g.d) continue;
+              if (g.i === n - 1) { wait = {...g, time: close, entry: b[g.i].c}; break; }
+              const x = b[g.i+1], R = g.d*(x.o - g.stop);
+              if (R <= .3) continue;
+              const target = x.o + g.d*R; let closed = false;
+              for (let j = g.i+1; j < n; j++) {
+                const hs = g.d > 0 ? b[j].l <= g.stop : b[j].h >= g.stop, ht = g.d > 0 ? b[j].h >= target : b[j].l <= target;
+                if (hs || ht) { free = b[j].t + 60; trades.push({win: !hs}); closed = true; break; }
+              }
+              if (!closed) break;
+            }
+            return {wait, trades};
+          }
           const fs = require('fs');
           const {TD_KEY, TG_TOKEN, TG_CHAT, FDR, EVENT} = process.env;
           const now = Date.now()/1000;
@@ -127,6 +234,34 @@ jobs:
               if (id === 'fdr') b = resample(b, 45).filter(x => x.t + step <= now);
               if (test) await tg(`ربات وصل شد. ${name}: ${b.length} کندل، آخرین قیمت ${b[b.length-1].c.toFixed(2)}`);
               if (b.length < 300) continue;
+              if (id === 'ma') {
+                if (test) await tg('استراتژی فیبوناچی (آزمایشی) فعال است.');
+                const g = fibReplay(b).wait;
+                const late = g ? (now - g.time)/60 : 0;
+                if (g && state.fib !== g.time && late <= 45) {
+                  const R = g.d*(g.entry - g.stop);
+                  if (R > .3) {
+                    await tg(`🌀 ${g.d>0 ? '🟢 خرید' : '🔴 فروش'} XAUUSD\nفیبوناچی ۰٫۵ تا ۰٫۶۱۸ (۱ ساعته، آزمایشی)\nورود حدود ${g.entry.toFixed(2)}\nحد ضرر ${g.stop.toFixed(2)}\nحد سود ${(g.entry + g.d*R).toFixed(2)}\n` + (late > 15 ? '⚠️ دیر رسیده؛ اگر قیمت دور شده وارد نشوید.\n' : '') + 'فقط دمو.');
+                    state.fib = g.time; fs.writeFileSync('state.json', JSON.stringify(state));
+                  }
+                }
+              }
+              if (id === 'ma') {
+                if (test) await tg('استراتژی‌های خط روند: شکست و برگشت (آزمایشی) فعال است.');
+                for (const bounce of [false, true]) {
+                const g = tlReplay(b, bounce).wait, sk = bounce ? 'tl3' : 'tl';
+                const late = g ? (now - g.time)/60 : 0;
+                if (g && state[sk] !== g.time && late <= 45) {
+                  const R = g.d*(g.entry - g.stop);
+                    const z = bounce ? zoneConfirm(b, b.length-1, g.d) : {};
+                    const star = z.ob || z.ifvg ? `⭐ تأییددار (${[z.ob && 'اردر بلاک', z.ifvg && 'IFVG'].filter(Boolean).join(' و ')})\n` : '';
+                  if (R > .3) {
+                    await tg(star + `📈 ${g.d>0 ? '🟢 خرید' : '🔴 فروش'} XAUUSD\n${bounce ? 'برگشت در لمس سوم خط روند' : 'شکست خط روند'} (۱ ساعته، آزمایشی)\nورود حدود ${g.entry.toFixed(2)}\nحد ضرر ${g.stop.toFixed(2)}\nحد سود ${(g.entry + g.d*(bounce ? 3 : 2)*R).toFixed(2)}\n` + (late > 15 ? '⚠️ دیر رسیده؛ اگر قیمت دور شده وارد نشوید.\n' : '') + 'فقط دمو.');
+                    state[sk] = g.time; fs.writeFileSync('state.json', JSON.stringify(state));
+                  }
+                }
+                }
+              }
               if (id === 'ma') {
                 const g = tkSignal(b, b.length-1);
                 if (test) await tg(`استراتژی آزمایشی تنکان/کیجون فعال است.`);
@@ -155,4 +290,3 @@ jobs:
           git diff --cached --quiet && exit 0
           git -c user.name=goldai -c user.email=goldai@users.noreply.github.com commit -m state
           git push
-          
